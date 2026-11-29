@@ -12,6 +12,7 @@ use gpui::{
 
 use paths::{local_settings_file_relative_path, task_file_name};
 use schemars::{JsonSchema, json_schema};
+use serde::Deserialize as _;
 use serde_json::Value;
 use settings_content::{CommandAliasTarget, ParseStatus};
 use std::{
@@ -41,11 +42,13 @@ use crate::{
     },
 };
 
-use settings_json::{infer_json_indent_size, parse_json_with_comments, update_value_in_json_text};
+use settings_json::{infer_json_indent_size, update_value_in_json_text};
 
 pub const LSP_SETTINGS_SCHEMA_URL_PREFIX: &str = "zed://schemas/settings/lsp/";
 
 const MAX_SETTINGS_FILE_WRITE_ATTEMPTS: usize = 3;
+const UNPARSABLE_SETTINGS_FILE_MESSAGE: &str =
+    "Settings file could not be parsed. Fix syntax errors before updating.";
 
 // GPUI resolves these aliases, but they are not part of the platform font inventory.
 const VIRTUAL_FONT_NAMES: [&str; 5] = [
@@ -556,17 +559,8 @@ impl SettingsStore {
     }
 
     pub async fn load_settings(fs: &Arc<dyn Fs>) -> Result<String> {
-        match fs.load(paths::settings_file()).await {
-            result @ Ok(_) => result,
-            Err(err) => {
-                if let Some(e) = err.downcast_ref::<std::io::Error>()
-                    && e.kind() == std::io::ErrorKind::NotFound
-                {
-                    return Ok(crate::initial_user_settings_content().to_string());
-                }
-                Err(err)
-            }
-        }
+        let (_, text) = load_settings_for_update(fs.as_ref()).await?;
+        Ok(text)
     }
 
     fn update_settings_file_inner(
@@ -580,51 +574,33 @@ impl SettingsStore {
                 async move {
                     let res = async move {
                         let settings_path = paths::settings_file().as_path();
-                        let (write_path, mut expected_text, old_text) =
-                            if fs.is_file(settings_path).await {
-                                let resolved_path =
-                                    fs.canonicalize(settings_path).await.with_context(|| {
-                                        format!(
-                                            "Failed to canonicalize settings path {:?}",
-                                            settings_path
-                                        )
-                                    })?;
-                                let text = fs.load(&resolved_path).await?;
-                                (resolved_path, text.clone(), text)
-                            } else {
-                                (
-                                    settings_path.to_path_buf(),
-                                    String::new(),
-                                    crate::initial_user_settings_content().to_string(),
-                                )
-                            };
+                        let (mut expected_text, old_text) =
+                            load_settings_for_update(fs.as_ref()).await?;
                         let updated_text = update(old_text.clone(), cx.clone())?;
                         let mut new_text = updated_text.clone();
 
                         let mut attempts = 0;
                         while !fs
                             .atomic_write_if_unchanged(
-                                write_path.clone(),
+                                settings_path.to_path_buf(),
                                 expected_text.clone(),
                                 new_text.clone(),
                             )
                             .await
                             .with_context(|| {
-                                format!("Failed to write settings to file {write_path:?}")
+                                format!("Failed to write settings to file {settings_path:?}")
                             })?
                         {
                             attempts += 1;
                             anyhow::ensure!(
                                 attempts < MAX_SETTINGS_FILE_WRITE_ATTEMPTS,
-                                "The settings file {write_path:?} kept changing while writing to it"
+                                "The settings file {settings_path:?} kept changing while writing to it"
                             );
-                            expected_text = match fs.load(&write_path).await {
-                                Ok(text) => text,
-                                Err(_) if !fs.is_file(&write_path).await => String::new(),
-                                Err(error) => return Err(error),
-                            };
+                            let current_text;
+                            (expected_text, current_text) =
+                                load_settings_for_update(fs.as_ref()).await?;
                             new_text =
-                                replay_settings_update(&old_text, &updated_text, &expected_text)?;
+                                replay_settings_update(&old_text, &updated_text, &current_text)?;
                         }
 
                         cx.update_global(|store: &mut SettingsStore, cx| {
@@ -654,7 +630,7 @@ impl SettingsStore {
     ) {
         self.setting_file_updates_tx
             .unbounded_send(Box::new(job))
-            .map_err(|err| anyhow::format_err!("Failed to enqueue a settings file job: {err}"))
+            .map_err(|error| anyhow::format_err!("Failed to enqueue a settings file job: {error}"))
             .log_with_level(log::Level::Warn);
     }
 
@@ -937,8 +913,7 @@ impl SettingsStore {
             if let ParseStatus::Failed { error } = &parse_status {
                 log::error!("Failed to parse settings for update: {error}");
             }
-            old_content
-                .context("Settings file could not be parsed. Fix syntax errors before updating.")?
+            old_content.context(UNPARSABLE_SETTINGS_FILE_MESSAGE)?
         };
         let mut new_content = old_content.clone();
         update(&mut new_content.content);
@@ -1739,15 +1714,36 @@ impl<T: Settings> AnySettingValue for SettingValue<T> {
     }
 }
 
+async fn load_settings_for_update(fs: &dyn Fs) -> Result<(String, String)> {
+    match fs.load(paths::settings_file()).await {
+        Ok(text) => Ok((text.clone(), text)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok((
+                String::new(),
+                crate::initial_user_settings_content().to_string(),
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn replay_settings_update(old_text: &str, new_text: &str, current_text: &str) -> Result<String> {
     let old_value = parse_settings_value(old_text)?;
     let new_value = parse_settings_value(new_text)?;
-    let mut text = if current_text.trim().is_empty() {
-        crate::initial_user_settings_content().to_string()
-    } else {
-        current_text.to_string()
-    };
-    let current_value = parse_settings_value(&text)?;
+    let mut text = current_text.to_string();
+    let current_value = parse_settings_value(&text)
+        .and_then(|value| {
+            anyhow::ensure!(
+                value.is_object(),
+                "the settings file does not hold an object"
+            );
+            Ok(value)
+        })
+        .context(UNPARSABLE_SETTINGS_FILE_MESSAGE)?;
     let mut target_value = current_value.clone();
     apply_value_change(&mut target_value, &old_value, &new_value);
     let tab_size = infer_json_indent_size(&text);
@@ -1766,13 +1762,11 @@ fn parse_settings_value(text: &str) -> Result<Value> {
     if text.trim().is_empty() {
         return Ok(Value::Object(serde_json::Map::new()));
     }
-    parse_json_with_comments::<Value>(text)
+    let mut deserializer = serde_json_lenient::Deserializer::from_str(text);
+    Ok(Value::deserialize(&mut deserializer)?)
 }
 
 fn apply_value_change(target: &mut Value, old_value: &Value, new_value: &Value) {
-    if old_value == new_value {
-        return;
-    }
     let (Value::Object(old_object), Value::Object(new_object)) = (old_value, new_value) else {
         *target = new_value.clone();
         return;
@@ -1781,22 +1775,24 @@ fn apply_value_change(target: &mut Value, old_value: &Value, new_value: &Value) 
         *target = new_value.clone();
         return;
     };
-    for key in old_object.keys().chain(new_object.keys()) {
-        match (old_object.get(key), new_object.get(key)) {
-            (Some(_), None) => {
-                target_object.remove(key);
-            }
-            (Some(old_child), Some(new_child)) => match target_object.get_mut(key) {
-                Some(target_child) => apply_value_change(target_child, old_child, new_child),
-                None if old_child != new_child => {
-                    target_object.insert(key.clone(), new_child.clone());
-                }
-                None => {}
-            },
-            (None, Some(new_child)) => {
-                target_object.insert(key.clone(), new_child.clone());
-            }
-            (None, None) => {}
+    for key in old_object.keys() {
+        if !new_object.contains_key(key) {
+            target_object.remove(key);
+        }
+    }
+    let empty_object = Value::Object(serde_json::Map::new());
+    for (key, new_child) in new_object {
+        let old_child = old_object.get(key);
+        if old_child == Some(new_child) {
+            continue;
+        }
+        let inserted = !target_object.contains_key(key);
+        let target_child = target_object
+            .entry(key.clone())
+            .or_insert_with(|| empty_object.clone());
+        apply_value_change(target_child, old_child.unwrap_or(&empty_object), new_child);
+        if inserted && *target_child == empty_object && old_child.is_some_and(Value::is_object) {
+            target_object.remove(key);
         }
     }
 }
@@ -1811,7 +1807,7 @@ mod tests {
     };
 
     use super::*;
-    use fs::FakeFs;
+    use fs::{FakeFs, RemoveOptions};
     use unindent::Unindent;
     use util::rel_path::rel_path;
 
@@ -1957,6 +1953,106 @@ mod tests {
                     migration_status: MigrationStatus::NotNeeded
                 }
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_update_settings_file_keeps_a_concurrent_change(cx: &mut gpui::TestAppContext) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.insert_file(
+            paths::settings_file(),
+            r#"{ "tabs": { "close_position": "right" } }"#.as_bytes().to_vec(),
+        )
+        .await;
+        cx.update(|cx| {
+            let mut store = SettingsStore::new(cx, &default_settings());
+            store.register_setting::<ItemSettings>();
+            cx.set_global(store);
+        });
+
+        let rx = cx.update(|cx| {
+            cx.global::<SettingsStore>()
+                .update_settings_file_with_completion(fs.clone(), {
+                    let fs = fs.clone();
+                    move |settings, _| {
+                        fs.insert_file(
+                            paths::settings_file(),
+                            r#"{ "tabs": { "close_position": "right", "git_status": true } }"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                        .now_or_never()
+                        .expect("the fake file system inserts files without waiting");
+                        settings.tabs.get_or_insert_default().close_position =
+                            Some(ClosePosition::Left);
+                    }
+                })
+        });
+        rx.await.unwrap().unwrap();
+
+        pretty_assertions::assert_eq!(
+            fs.load(paths::settings_file()).await.unwrap(),
+            r#"{ "tabs": { "close_position": "left", "git_status": true } }"#
+        );
+        cx.update(|cx| {
+            let item_settings = cx.global::<SettingsStore>().get::<ItemSettings>(None);
+            assert_eq!(
+                (item_settings.close_position, item_settings.git_status),
+                (ClosePosition::Left, true)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_update_settings_file_starts_only_a_missing_file_from_the_template(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::settings_file()).await.unwrap();
+        cx.update(|cx| {
+            let mut store = SettingsStore::new(cx, &default_settings());
+            store.register_setting::<ItemSettings>();
+            cx.set_global(store);
+        });
+        let close_tabs_on_the_left = |settings: &mut SettingsContent| {
+            settings.tabs.get_or_insert_default().close_position = Some(ClosePosition::Left);
+        };
+        let update_settings_file = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                cx.global::<SettingsStore>()
+                    .update_settings_file_with_completion(fs.clone(), move |settings, _| {
+                        close_tabs_on_the_left(settings)
+                    })
+            })
+        };
+
+        let read_error = update_settings_file(cx)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            read_error.lines().next(),
+            Some(format!("not a file: {:?}", paths::settings_file()).as_str())
+        );
+
+        fs.remove_dir(paths::settings_file(), RemoveOptions::default())
+            .await
+            .unwrap();
+        update_settings_file(cx).await.unwrap().unwrap();
+
+        let template_with_the_update = cx.update(|cx| {
+            cx.global::<SettingsStore>().new_text_for_update(
+                crate::initial_user_settings_content().to_string(),
+                close_tabs_on_the_left,
+            )
+        });
+        pretty_assertions::assert_eq!(
+            fs.load(paths::settings_file()).await.unwrap(),
+            template_with_the_update.unwrap()
         );
     }
 
@@ -2126,30 +2222,91 @@ mod tests {
     fn test_replayed_settings_update_keeps_a_concurrent_edit() {
         let old_text = r#"{ "buffer_font_size": 15, "tab_size": 2 }"#;
         let updated_text = r#"{ "buffer_font_size": 15, "vim_mode": true }"#;
-        let concurrent_text = "{\n  // mine\n  \"buffer_font_size\": 18\n}";
+        let concurrent_text = "{\n  // mine\n  \"buffer_font_size\": 18,\n  \"tab_size\": 2\n}";
 
         pretty_assertions::assert_eq!(
             replay_settings_update(old_text, updated_text, concurrent_text).unwrap(),
             "{\n  \"vim_mode\": true,\n  // mine\n  \"buffer_font_size\": 18\n}"
         );
         pretty_assertions::assert_eq!(
-            parse_settings_value(
-                &replay_settings_update("", r#"{ "vim_mode": true }"#, "{}").unwrap()
-            )
-            .unwrap(),
-            serde_json::json!({ "vim_mode": true })
+            [r#"{ "vim_mode": false }"#, ""].map(|old_text| {
+                let replayed = replay_settings_update(old_text, r#"{ "vim_mode": true }"#, "\n");
+                parse_settings_value(&replayed.unwrap()).unwrap()
+            }),
+            [(); 2].map(|_| serde_json::json!({ "vim_mode": true }))
         );
         pretty_assertions::assert_eq!(
             parse_settings_value(
                 &replay_settings_update(
                     r#"{ "theme": { "mode": "system", "light": "One Light", "dark": "One Dark" } }"#,
-                    r#"{ "theme": { "mode": "system", "light": "One Light", "dark": "One Dark" }, "vim_mode": true }"#,
+                    r#"{ "theme": { "mode": "dark", "light": "One Light", "dark": "One Dark" }, "vim_mode": true }"#,
                     r#"{ "theme": "Ayu Dark" }"#,
                 )
                 .unwrap()
             )
             .unwrap(),
-            serde_json::json!({ "theme": "Ayu Dark", "vim_mode": true })
+            serde_json::json!({
+                "theme": { "mode": "dark", "light": "One Light", "dark": "One Dark" },
+                "vim_mode": true
+            })
+        );
+        pretty_assertions::assert_eq!(
+            parse_settings_value(
+                &replay_settings_update(
+                    r#"{ "terminal": { "font_size": 14 } }"#,
+                    r#"{ "terminal": { "font_size": 14, "dock": "left" } }"#,
+                    "{}",
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "terminal": { "dock": "left" } })
+        );
+        pretty_assertions::assert_eq!(
+            parse_settings_value(
+                &replay_settings_update(
+                    r#"{ "terminal": { "dock": "left" }, "git": { "inline_blame": 1 }, "tabs": 1 }"#,
+                    r#"{ "terminal": {}, "git": {}, "tabs": {}, "vim": {} }"#,
+                    r#"{ "git": { "inline_blame": 1 }, "tab_size": 2, "vim": 5 }"#,
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "git": {}, "tab_size": 2, "tabs": {}, "vim": {} })
+        );
+        pretty_assertions::assert_eq!(
+            parse_settings_value(
+                &replay_settings_update(
+                    r#"{ "theme": "One Dark" }"#,
+                    r#"{ "theme": "One Dark", "languages": { "Rust": { "tab_size": 2 } } }"#,
+                    r#"{ "theme": "One Dark", "languages": { "Python": { "tab_size": 8 } } }"#,
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({
+                "theme": "One Dark",
+                "languages": {
+                    "Python": { "tab_size": 8 },
+                    "Rust": { "tab_size": 2 }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn test_replayed_settings_update_accepts_and_refuses_the_texts_that_the_update_does() {
+        pretty_assertions::assert_eq!(
+            replay_settings_update(r#"{"a":1} }"#, r#"{"a":2} }"#, r#"{"a":1, "b":3} }"#)
+                .map_err(|error| error.to_string()),
+            Ok(String::from(r#"{"a":2, "b":3} }"#))
+        );
+        pretty_assertions::assert_eq!(
+            replay_settings_update(r#"{"a":1}"#, r#"{"a":2}"#, "[1, 2]")
+                .map_err(|error| error.to_string()),
+            Err(String::from(
+                "Settings file could not be parsed. Fix syntax errors before updating."
+            ))
         );
     }
 

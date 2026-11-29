@@ -30,20 +30,6 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::mem::MaybeUninit;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use rustix::{
-    fs::{CWD, RenameFlags, renameat_with},
-    io::Errno,
-};
-#[cfg(target_os = "windows")]
-use windows::{
-    Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2},
-        Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
-    },
-    core::{HRESULT, HSTRING},
-};
-
 use async_tar::Archive;
 use futures::{AsyncRead, FutureExt as _, Stream, StreamExt, future::BoxFuture};
 use git::repository::{GitRepository, RealGitRepository, untrusted_git_command};
@@ -639,6 +625,7 @@ pub struct RealWatcher {}
 
 const FILE_LOCK_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
 const FILE_LOCK_MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
+const CONDITIONAL_WRITE_LOCK_FILE: &str = "conditional_write.lock";
 
 impl RealFs {
     pub fn new(git_binary_path: Option<PathBuf>, executor: BackgroundExecutor) -> Arc<Self> {
@@ -664,16 +651,7 @@ impl RealFs {
     async fn open_lock_file(&self, path: &Path) -> Result<Arc<std::fs::File>> {
         let path = path.to_owned();
         self.executor
-            .spawn(async move {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-                    .with_context(|| format!("opening {path:?}"))?;
-                Ok(Arc::new(file))
-            })
+            .spawn(async move { open_lock_file(&path).map(Arc::new) })
             .await
     }
 
@@ -1118,21 +1096,8 @@ impl Fs for RealFs {
         Ok(bytes)
     }
 
-    #[cfg(not(target_os = "windows"))]
     async fn atomic_write(&self, path: PathBuf, data: String) -> Result<()> {
-        smol::unblock(move || {
-            // Use the directory of the destination as temp dir to avoid
-            // invalid cross-device link error, and XDG_CACHE_DIR for fallback.
-            // See https://github.com/zed-industries/zed/pull/8437 for more details.
-            let mut tmp_file =
-                tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-            tmp_file.write_all(data.as_bytes())?;
-            tmp_file.persist(path)?;
-            anyhow::Ok(())
-        })
-        .await?;
-
-        Ok(())
+        smol::unblock(move || write_atomically(&path, data.as_bytes())).await
     }
 
     async fn atomic_write_if_unchanged(
@@ -1142,38 +1107,14 @@ impl Fs for RealFs {
         data: String,
     ) -> Result<bool> {
         smol::unblock(move || {
-            compare_and_swap_file(&path, expected_text.as_bytes(), data.as_bytes())
+            write_if_unchanged(
+                &path,
+                expected_text.as_bytes(),
+                data.as_bytes(),
+                &paths::temp_dir().join(CONDITIONAL_WRITE_LOCK_FILE),
+            )
         })
         .await
-    }
-
-    #[cfg(target_os = "windows")]
-    async fn atomic_write(&self, path: PathBuf, data: String) -> Result<()> {
-        smol::unblock(move || {
-            // If temp dir is set to a different drive than the destination,
-            // we receive error:
-            //
-            // failed to persist temporary file:
-            // The system cannot move the file to a different disk drive. (os error 17)
-            //
-            // This is because `ReplaceFileW` does not support cross volume moves.
-            // See the remark section: "The backup file, replaced file, and replacement file must all reside on the same volume."
-            // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew#remarks
-            //
-            // So we use the directory of the destination as a temp dir to avoid it.
-            // https://github.com/zed-industries/zed/issues/16571
-            let temp_dir = TempDir::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-            let temp_file = {
-                let temp_file_path = temp_dir.path().join("temp_file");
-                let mut file = std::fs::File::create_new(&temp_file_path)?;
-                file.write_all(data.as_bytes())?;
-                temp_file_path
-            };
-            atomic_replace(path.as_path(), temp_file.as_path())?;
-            anyhow::Ok(())
-        })
-        .await?;
-        Ok(())
     }
 
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
@@ -1213,15 +1154,7 @@ impl Fs for RealFs {
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
         let path = path.to_owned();
         self.executor
-            .spawn(async move {
-                #[cfg(target_os = "windows")]
-                let result = Self::canonicalize(&path);
-
-                #[cfg(not(target_os = "windows"))]
-                let result = std::fs::canonicalize(&path);
-
-                result.with_context(|| format!("canonicalizing {path:?}"))
-            })
+            .spawn(async move { canonicalize_path(&path) })
             .await
     }
 
@@ -1660,6 +1593,7 @@ struct FakeFsState {
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
+    write_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
@@ -2164,6 +2098,7 @@ impl FakeFs {
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
+            write_errors: std::collections::HashMap::default(),
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
@@ -2268,6 +2203,9 @@ impl FakeFs {
             recreate_inode: bool,
         ) -> Result<()> {
             let mut state = this.state.lock();
+            if let Some(message) = state.write_errors.get(path) {
+                anyhow::bail!("{message}");
+            }
             let path_buf = path.to_path_buf();
             *state.path_write_counts.entry(path_buf).or_insert(0) += 1;
             let new_inode = state.get_and_increment_inode();
@@ -2971,6 +2909,15 @@ impl FakeFs {
             .remove(&Self::remove_dir_error_key(path.as_ref()));
     }
 
+    pub fn set_write_error(&self, path: impl AsRef<Path>, message: Option<&str>) {
+        let path = normalize_path(path.as_ref());
+        let mut state = self.state.lock();
+        match message {
+            Some(message) => state.write_errors.insert(path, message.to_string()),
+            None => state.write_errors.remove(&path),
+        };
+    }
+
     /// Entry resolution in `try_entry` ignores drive prefixes, so the error
     /// injection map must too.
     /// Otherwise, on Windows, a key like `C:\workspace\dir` would never match a
@@ -3642,6 +3589,8 @@ impl Fs for FakeFs {
         if let Some(path) = path.parent() {
             self.create_dir(path).await?;
         }
+        let resolved_path = self.state.lock().canonicalize(&path, true);
+        let path = resolved_path.unwrap_or(path);
         let current_bytes = self.read_file_sync(&path).unwrap_or_default();
         if current_bytes != expected_text.as_bytes() {
             return Ok(false);
@@ -4061,244 +4010,100 @@ async fn file_id(path: impl AsRef<Path>) -> Result<u64> {
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const MAX_CONTENT_SWAPS: usize = 4;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
+fn write_if_unchanged(path: &Path, expected: &[u8], data: &[u8], lock_path: &Path) -> Result<bool> {
+    let _lock_file = match lock_exclusively(lock_path) {
+        Ok(lock_file) => Some(lock_file),
+        Err(error) => {
+            log::warn!("writing {path:?} without a lock: {error:#}");
+            None
+        }
+    };
+    let resolved_path = if path.is_file() {
+        Some(canonicalize_path(path)?)
+    } else {
+        None
+    };
+    let path = resolved_path.as_deref().unwrap_or(path);
+    let current = match std::fs::read(path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {path:?}")),
+    };
+    if current != expected {
         return Ok(false);
     }
-    let mut temp_file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    temp_file.write_all(data)?;
-    temp_file.as_file().sync_all()?;
-    let mut temp_path = temp_file.into_temp_path();
-    for _ in 0..MAX_CONTENT_SWAPS {
-        if expected.is_empty() {
-            match renameat_with(CWD, &*temp_path, CWD, path, RenameFlags::NOREPLACE) {
-                Ok(()) => {
-                    temp_path.disable_cleanup(true);
-                    return Ok(true);
-                }
-                Err(error) if error == Errno::EXIST => {}
-                Err(_) => return compare_and_persist(temp_path, path, expected),
-            }
-        }
-        match renameat_with(CWD, &*temp_path, CWD, path, RenameFlags::EXCHANGE) {
-            Ok(()) => {
-                temp_path.disable_cleanup(true);
-                let mut holder = temp_path.to_path_buf();
-                let result = resolve_displaced_content(
-                    path,
-                    &mut holder,
-                    expected,
-                    data,
-                    |target, holder| {
-                        renameat_with(CWD, holder.as_path(), CWD, target, RenameFlags::EXCHANGE)?;
-                        Ok(())
-                    },
-                );
-                return result.with_context(|| {
-                    format!("displaced content of {path:?} is kept at {holder:?}")
-                });
-            }
-            Err(error) if error == Errno::NOENT && expected.is_empty() => {}
-            Err(error) if error == Errno::NOENT => return Ok(false),
-            Err(_) => return compare_and_persist(temp_path, path, expected),
-        }
-    }
-    anyhow::bail!("{path:?} kept appearing and disappearing during a conditional write")
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    let mut temp_file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    temp_file.write_all(data)?;
-    compare_and_persist(temp_file.into_temp_path(), path, expected)
-}
-
-#[cfg(target_os = "windows")]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
-    }
-    let mut temp_dir = TempDir::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    let replacement = temp_dir.path().join("temp_file");
-    let backup = temp_dir.path().join("backup");
-    std::fs::File::create_new(&replacement)?.write_all(data)?;
-    for _ in 0..MAX_CONTENT_SWAPS {
-        if expected.is_empty() {
-            match rename_without_replace(&replacement, path) {
-                Ok(()) => return Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(anyhow::Error::from(error)),
-            }
-        }
-        match replace_file_with_backup(path, &replacement, &backup) {
-            Ok(()) => {
-                let temp_dir = temp_dir.keep();
-                let mut holder = backup.clone();
-                let result = resolve_displaced_content(
-                    path,
-                    &mut holder,
-                    expected,
-                    data,
-                    |target, holder| {
-                        let next = if *holder == replacement {
-                            &backup
-                        } else {
-                            &replacement
-                        };
-                        if let Err(error) = replace_file_with_backup(target, holder.as_path(), next)
-                        {
-                            if error.code()
-                                == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0)
-                            {
-                                rename_without_replace(next, target).with_context(|| {
-                                    format!(
-                                        "{target:?} is missing, its content is kept at {next:?}"
-                                    )
-                                })?;
-                            }
-                            return Err(anyhow::Error::from(error));
-                        }
-                        *holder = next.clone();
-                        Ok(())
-                    },
-                );
-                if result.is_ok()
-                    && let Err(error) = std::fs::remove_dir(&temp_dir)
-                {
-                    log::error!("failed to remove {temp_dir:?}: {error}");
-                }
-                return result.with_context(|| {
-                    format!("displaced content of {path:?} is kept at {holder:?}")
-                });
-            }
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
-                if !expected.is_empty() {
-                    return Ok(false);
-                }
-            }
-            Err(error)
-                if error.code() == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0) =>
-            {
-                return match rename_without_replace(&backup, path) {
-                    Ok(()) => {
-                        Err(anyhow::Error::from(error)
-                            .context(format!("failed to replace {path:?}")))
-                    }
-                    Err(restore_error) => {
-                        temp_dir.disable_cleanup(true);
-                        Err(anyhow::Error::from(error).context(format!(
-                            "failed to replace {path:?}, its original content is kept at {backup:?}: {restore_error}"
-                        )))
-                    }
-                };
-            }
-            Err(error) => {
-                return Err(
-                    anyhow::Error::from(error).context(format!("failed to replace {path:?}"))
-                );
-            }
-        }
-    }
-    anyhow::bail!("{path:?} kept appearing and disappearing during a conditional write")
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn resolve_displaced_content(
-    target: &Path,
-    holder: &mut PathBuf,
-    expected: &[u8],
-    data: &[u8],
-    mut swap: impl FnMut(&Path, &mut PathBuf) -> Result<()>,
-) -> Result<bool> {
-    let displaced = read_displaced_content(holder)?;
-    if displaced == expected {
-        remove_displaced_file(holder);
-        return Ok(true);
-    }
-    let mut visible = data.to_vec();
-    let mut restoring = displaced;
-    for _ in 0..MAX_CONTENT_SWAPS {
-        swap(target, holder)?;
-        let displaced = read_displaced_content(holder)?;
-        if displaced == visible {
-            anyhow::ensure!(
-                displaced == data || displaced == expected,
-                "{target:?} was modified concurrently"
-            );
-            remove_displaced_file(holder);
-            return Ok(false);
-        }
-        visible = restoring;
-        restoring = displaced;
-    }
-    anyhow::bail!("{target:?} kept changing while restoring its content")
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn read_displaced_content(path: &Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(path)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
-        {
-            Ok(Vec::new())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn remove_displaced_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        log::error!("failed to remove {path:?}: {error}");
-    }
-}
-
-#[cfg(unix)]
-fn compare_and_persist(
-    temp_path: tempfile::TempPath,
-    path: &Path,
-    expected: &[u8],
-) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
-    }
-    temp_path.persist(path)?;
+    write_atomically(path, data)?;
     Ok(true)
 }
 
-fn read_bytes_or_empty(path: &Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+fn canonicalize_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let result = RealFs::canonicalize(path);
+
+    #[cfg(not(target_os = "windows"))]
+    let result = std::fs::canonicalize(path);
+
+    result.with_context(|| format!("canonicalizing {path:?}"))
+}
+
+fn lock_exclusively(lock_path: &Path) -> Result<std::fs::File> {
+    if let Some(lock_directory) = lock_path.parent() {
+        std::fs::create_dir_all(lock_directory)
+            .with_context(|| format!("creating {lock_directory:?}"))?;
     }
+    let lock_file = open_lock_file(lock_path)?;
+    while let Err(error) = lock_file.lock() {
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error).with_context(|| format!("locking {lock_path:?}"));
+        }
+    }
+    Ok(lock_file)
+}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("opening {path:?}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
+    // Use the directory of the destination as temp dir to avoid
+    // invalid cross-device link error, and XDG_CACHE_DIR for fallback.
+    // See https://github.com/zed-industries/zed/pull/8437 for more details.
+    let mut tmp_file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
+    tmp_file.write_all(data)?;
+    tmp_file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn replace_file_with_backup(
-    replaced_file: &Path,
-    replacement_file: &Path,
-    backup_file: &Path,
-) -> windows::core::Result<()> {
-    unsafe {
-        ReplaceFileW(
-            &HSTRING::from(replaced_file.as_os_str()),
-            &HSTRING::from(replacement_file.as_os_str()),
-            &HSTRING::from(backup_file.as_os_str()),
-            REPLACE_FILE_FLAGS::default(),
-            None,
-            None,
-        )
-    }
+fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
+    // If temp dir is set to a different drive than the destination,
+    // we receive error:
+    //
+    // failed to persist temporary file:
+    // The system cannot move the file to a different disk drive. (os error 17)
+    //
+    // This is because `ReplaceFileW` does not support cross volume moves.
+    // See the remark section: "The backup file, replaced file, and replacement file must all reside on the same volume."
+    // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew#remarks
+    //
+    // So we use the directory of the destination as a temp dir to avoid it.
+    // https://github.com/zed-industries/zed/issues/16571
+    let temp_dir = TempDir::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
+    let temp_file = {
+        let temp_file_path = temp_dir.path().join("temp_file");
+        let mut file = std::fs::File::create_new(&temp_file_path)?;
+        file.write_all(data)?;
+        temp_file_path
+    };
+    atomic_replace(path, temp_file.as_path())?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -4413,31 +4218,175 @@ mod tests {
         assert!(!has_reader, "the timed out git process is still running");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn test_displaced_content_of_another_writer_is_restored() {
+    fn test_write_if_unchanged_replaces_only_the_expected_content() {
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let target = temp_dir.path().join("settings.json");
-        let mut holder = temp_dir.path().join("displaced");
-        std::fs::write(&target, "ours").unwrap();
-        std::fs::write(&holder, "theirs").unwrap();
+        let lock_path = temp_dir.path().join("locks").join("write.lock");
+        let directory = temp_dir.path().join("config");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let foreign = b"{\"foreign\": true}\xff".to_vec();
+        std::fs::write(&path, &foreign).unwrap();
+        let link_path = temp_dir.path().join("link.json");
+        std::os::unix::fs::symlink("config/settings.json", &link_path).unwrap();
 
-        let written =
-            resolve_displaced_content(&target, &mut holder, b"base", b"ours", |target, holder| {
-                let target_content = std::fs::read(target)?;
-                std::fs::write(target, std::fs::read(&*holder)?)?;
-                std::fs::write(&*holder, target_content)?;
-                Ok(())
-            })
-            .unwrap();
+        let replaced = write_if_unchanged(&link_path, b"old", b"ours", &lock_path).unwrap();
+        assert_eq!((replaced, std::fs::read(&path).unwrap()), (false, foreign));
 
+        let replaced =
+            write_if_unchanged(&link_path, b"{\"foreign\": true}\xff", b"ours", &lock_path);
         assert_eq!(
             (
-                written,
-                std::fs::read_to_string(&target).unwrap(),
-                holder.exists()
+                replaced.unwrap(),
+                std::fs::read(&path).unwrap(),
+                std::fs::read_link(&link_path).unwrap()
             ),
-            (false, String::from("theirs"), false)
+            (
+                true,
+                b"ours".to_vec(),
+                PathBuf::from("config/settings.json")
+            )
         );
+        assert_eq!(file_names(&directory), ["settings.json"]);
+    }
+
+    #[test]
+    fn test_write_if_unchanged_treats_a_dangling_link_and_a_link_to_a_device_as_an_empty_file() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let directory = temp_dir.path().join("config");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::os::unix::fs::symlink("missing.json", &path).unwrap();
+
+        let replaced = write_if_unchanged(&path, b"expected", b"ours", &lock_path).unwrap();
+        assert_eq!(
+            (replaced, std::fs::read_link(&path).unwrap()),
+            (false, PathBuf::from("missing.json"))
+        );
+
+        let replaced = write_if_unchanged(&path, b"", b"ours", &lock_path).unwrap();
+        assert_eq!(
+            (replaced, std::fs::read(&path).unwrap()),
+            (true, b"ours".to_vec())
+        );
+        assert_eq!(file_names(&directory), ["settings.json"]);
+
+        let device_directory_is_writable = tempfile::tempfile_in("/dev").is_ok();
+        if !device_directory_is_writable {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+            let replaced = write_if_unchanged(&path, b"", b"ours", &lock_path).unwrap();
+            assert_eq!(
+                (
+                    replaced,
+                    std::fs::read(&path).unwrap(),
+                    std::fs::read_link(&path).ok()
+                ),
+                (true, b"ours".to_vec(), None)
+            );
+        }
+    }
+
+    #[test]
+    fn test_write_if_unchanged_keeps_a_link_whose_target_cannot_be_resolved() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let long_name = "a".repeat(200);
+        let mut directory = temp_dir.path().to_path_buf();
+        for _ in 0..21 {
+            std::fs::create_dir(directory.join(&long_name)).unwrap();
+            std::os::unix::fs::symlink(&long_name, directory.join("link")).unwrap();
+            directory.push("link");
+        }
+        let target = directory.join("settings.json");
+        std::fs::write(&target, "old").unwrap();
+        let path = temp_dir.path().join("settings.json");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let replaced = write_if_unchanged(&path, b"old", b"ours", &lock_path);
+        assert_eq!(
+            (
+                replaced.map_err(|error| error.to_string()),
+                std::fs::read_link(&path).unwrap(),
+                std::fs::read(&target).unwrap()
+            ),
+            (
+                Err(format!("canonicalizing {path:?}")),
+                target,
+                b"old".to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn test_write_if_unchanged_writes_when_the_lock_cannot_be_taken() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        let path = temp_dir.path().join("settings.json");
+        std::fs::write(&path, "old").unwrap();
+
+        let replaced = write_if_unchanged(&path, b"other", b"ours", &lock_path).unwrap();
+        assert_eq!(
+            (replaced, std::fs::read(&path).unwrap()),
+            (false, b"old".to_vec())
+        );
+
+        let replaced = write_if_unchanged(&path, b"old", b"ours", &lock_path).unwrap();
+        assert_eq!(
+            (replaced, std::fs::read(&path).unwrap()),
+            (true, b"ours".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_concurrent_conditional_writes_do_not_lose_updates() {
+        const WRITERS: usize = 4;
+        const INCREMENTS_PER_WRITER: usize = 250;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let directory = temp_dir.path().join("config");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("counter");
+        std::fs::write(&path, "0").unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    for _ in 0..INCREMENTS_PER_WRITER {
+                        loop {
+                            let current = std::fs::read_to_string(&path).unwrap();
+                            let next = (current.parse::<usize>().unwrap() + 1).to_string();
+                            let replaced = write_if_unchanged(
+                                &path,
+                                current.as_bytes(),
+                                next.as_bytes(),
+                                &lock_path,
+                            );
+                            if replaced.unwrap() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            (WRITERS * INCREMENTS_PER_WRITER).to_string()
+        );
+        assert_eq!(file_names(&directory), ["counter"]);
+    }
+
+    fn file_names(directory: &Path) -> Vec<OsString> {
+        let mut names = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 }

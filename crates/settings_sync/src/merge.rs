@@ -1,20 +1,66 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use crate::classifier::DocumentClassifier;
+use crate::sync_path::SyncPath;
 use anyhow::{Context as _, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 use settings_content::{PlatformOverrides, ReleaseChannelOverrides};
 use settings_json::{
     infer_json_indent_size, parse_json_with_comments, replace_object_value_in_json_text,
 };
-
-use crate::classifier::DocumentClassifier;
-use crate::sync_path::SyncPath;
 
 pub type PathMap = BTreeMap<SyncPath, Value>;
 
 pub const SETTINGS_SYNC_KEY: &str = "settings_sync";
 pub const SETTINGS_SYNC_ENABLED_KEY: &str = "enabled";
 pub const SETTINGS_SYNC_EXCLUDE_KEY: &str = "exclude";
+pub const MAX_EXCLUSIONS: usize = 1024;
+
+// TODO kb cloud: exclusions synced from the group doc are a group-wide
+// redaction lever (any member can strip the whole doc); state this in the
+// RFC security section. Built-ins cannot be overridden by users — the
+// long-term fix is schema-driven `#[machine_scope]` instead of this list;
+// changing the list or its replication axes requires a
+// NON_MIGRATION_SCHEMA_EPOCH_BUMPS bump.
+pub(crate) const BUILT_IN_EXCLUSIONS: &[&[&str]] = &[
+    &[SETTINGS_SYNC_KEY, SETTINGS_SYNC_ENABLED_KEY],
+    &["proxy"],
+    &["edit_predictions", "copilot", "proxy"],
+    &["edit_predictions", "copilot", "proxy_no_verify"],
+    &["server_url"],
+    &["credentials_url"],
+    &["ssh_connections"],
+    &["wsl_connections"],
+    &["dev_container_connections"],
+    &["audio", "experimental.input_audio_device"],
+    &["audio", "experimental.output_audio_device"],
+    &["terminal", "env"],
+    &["lsp", "*", "binary", "env"],
+    &["dap", "*", "env"],
+    &["context_servers", "*", "env"],
+    &["context_servers", "*", "command", "env"],
+    &["context_servers", "*", "headers"],
+    &["context_servers", "*", "oauth"],
+    &["context_servers", "*", "settings"],
+    &["agent_servers", "*", "env"],
+    &["language_models", "lmstudio", "api_key"],
+    &["language_models", "*", "custom_headers"],
+    &[
+        "language_models",
+        "openai_compatible",
+        "*",
+        "custom_headers",
+    ],
+    &[
+        "language_models",
+        "anthropic_compatible",
+        "*",
+        "custom_headers",
+    ],
+];
+
+const EXCLUSION_LIST_PATH: [&str; 2] = [SETTINGS_SYNC_KEY, SETTINGS_SYNC_EXCLUDE_KEY];
+const POINTER_EDGE_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
 
 pub fn flatten_doc(classifier: &DocumentClassifier, doc: &Value) -> PathMap {
     let mut paths = PathMap::new();
@@ -42,27 +88,98 @@ pub fn unflatten(paths: &PathMap) -> Value {
     doc
 }
 
-pub fn value_at_path<'a>(doc: &'a Value, path: &SyncPath) -> Option<&'a Value> {
-    let mut current = doc;
-    for segment in path.segments() {
-        current = current.as_object()?.get(segment)?;
+pub fn value_under(paths: &PathMap, path: &SyncPath) -> Option<Value> {
+    if let Some(value) = paths.get(path) {
+        return Some(value.clone());
     }
-    Some(current)
+    let depth = path.segments().len();
+    let descendants = paths
+        .range(path.clone()..)
+        .take_while(|(descendant, _)| descendant.starts_with(path))
+        .map(|(descendant, value)| {
+            (
+                SyncPath::from_segments(descendant.segments().iter().skip(depth).cloned()),
+                value.clone(),
+            )
+        })
+        .collect::<PathMap>();
+    (!descendants.is_empty()).then(|| unflatten(&descendants))
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Conflict {
-    pub path: SyncPath,
-    pub base: Option<Value>,
-    pub local: Option<Value>,
-    pub remote: Option<Value>,
-    pub changed_by: Option<String>,
+pub fn invalid_exclusion_list(doc: &Value) -> Option<String> {
+    let root = doc.as_object()?;
+    let list_path = exclusion_list_path();
+    if let Some(settings_sync) = root.get(SETTINGS_SYNC_KEY) {
+        if !settings_sync.is_object() {
+            return Some(format!("/{SETTINGS_SYNC_KEY} must be an object"));
+        }
+        match settings_sync.get(SETTINGS_SYNC_EXCLUDE_KEY) {
+            None => {}
+            Some(Value::Array(pointers)) => {
+                if let Some(pointer) = pointers
+                    .iter()
+                    .find(|pointer| !pointer.as_str().is_some_and(is_valid_exclusion_pointer))
+                {
+                    return Some(format!(
+                        "{list_path} holds {pointer}, which is not a valid exclusion"
+                    ));
+                }
+            }
+            Some(_) => return Some(format!("{list_path} must be a list of exclusions")),
+        }
+    }
+    let profile_blocks = root
+        .get("profiles")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, profile)| {
+            let block_path = SyncPath::from_segments(["profiles", name.as_str(), "settings"]);
+            Some((block_path, profile.get("settings")?))
+        });
+    root.iter()
+        .map(|(key, block)| (SyncPath::root().join(key), block))
+        .chain(profile_blocks)
+        .find_map(|(block_path, block)| {
+            block
+                .get(SETTINGS_SYNC_KEY)?
+                .get(SETTINGS_SYNC_EXCLUDE_KEY)?;
+            Some(format!(
+                "{block_path} holds a list of sync exclusions, move its entries to {list_path}"
+            ))
+        })
 }
 
-#[derive(Debug, Default, PartialEq)]
+pub fn partial_exclusion(classifier: &DocumentClassifier, doc: &Value) -> Option<String> {
+    let list_path = exclusion_list_path();
+    let built_in = ExclusionSet::built_in();
+    value_at_path(doc, &list_path)?
+        .as_array()?
+        .iter()
+        .find_map(|pointer| {
+            let path = SyncPath::parse(pointer.as_str()?)?;
+            if built_in.is_excluded(&path) {
+                return None;
+            }
+            let covering = Value::String(classifier.setting_split_by(&path)?.to_string());
+            Some(format!(
+                "{list_path} holds {pointer}, which excludes only a part of a setting; exclude the whole setting with {covering} instead"
+            ))
+        })
+}
+
+pub fn is_valid_exclusion_pointer(pointer: &str) -> bool {
+    pointer == "/"
+        || pointer
+            .strip_prefix('/')
+            .unwrap_or(pointer)
+            .split('/')
+            .all(is_valid_exclusion_segment)
+}
+
 pub struct ThreeWayMerge {
     pub merged: PathMap,
-    pub conflicts: Vec<Conflict>,
+    pub conflicts: Vec<SyncPath>,
 }
 
 pub fn merge_three_way(base: &PathMap, local: &PathMap, remote: &PathMap) -> ThreeWayMerge {
@@ -72,17 +189,16 @@ pub fn merge_three_way(base: &PathMap, local: &PathMap, remote: &PathMap) -> Thr
     paths.extend(remote.keys());
 
     let mut merged = PathMap::new();
-    let mut conflicts = Vec::new();
+    let mut conflicts = BTreeSet::new();
     for path in paths {
         let base_value = base.get(path);
         let local_value = local.get(path);
         let remote_value = remote.get(path);
 
-        if is_exclusion_carrier(path)
-            && let Some(exclusion_list) =
+        if is_exclusion_list(path) {
+            if let Some(exclusion_list) =
                 merge_exclusion_lists(base_value, local_value, remote_value)
-        {
-            if let Some(exclusion_list) = exclusion_list {
+            {
                 merged.insert(path.clone(), exclusion_list);
             }
             continue;
@@ -95,13 +211,7 @@ pub fn merge_three_way(base: &PathMap, local: &PathMap, remote: &PathMap) -> Thr
         } else if remote_value == base_value {
             local_value
         } else {
-            conflicts.push(Conflict {
-                path: path.clone(),
-                base: base_value.cloned(),
-                local: local_value.cloned(),
-                remote: remote_value.cloned(),
-                changed_by: None,
-            });
+            conflicts.insert(path.clone());
             remote_value
         };
         if let Some(value) = winner {
@@ -109,9 +219,11 @@ pub fn merge_three_way(base: &PathMap, local: &PathMap, remote: &PathMap) -> Thr
         }
     }
 
-    resolve_structural_overlaps(base, local, remote, &mut merged, &mut conflicts);
-    conflicts.sort_by(|left, right| left.path.cmp(&right.path));
-    ThreeWayMerge { merged, conflicts }
+    resolve_structural_overlaps(remote, &mut merged, &mut conflicts);
+    ThreeWayMerge {
+        merged,
+        conflicts: conflicts.into_iter().collect(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,28 +250,8 @@ pub fn diff_paths(current: &PathMap, target: &PathMap) -> Vec<SyncOp> {
             (None, None) => {}
         }
     }
-    deletions.sort_by_key(|op| match op {
-        SyncOp::Delete { path } | SyncOp::Set { path, .. } => {
-            std::cmp::Reverse(path.segments().len())
-        }
-    });
     deletions.extend(updates);
     deletions
-}
-
-pub fn apply_ops_to_text(text: &str, ops: &[SyncOp]) -> String {
-    let tab_size = infer_json_indent_size(text);
-    let mut text = text.to_string();
-    for op in ops {
-        let (path, new_value) = match op {
-            SyncOp::Set { path, value } => (path, Some(value)),
-            SyncOp::Delete { path } => (path, None),
-        };
-        let (range, replacement) =
-            replace_object_value_in_json_text(&text, path.segments(), tab_size, new_value);
-        text.replace_range(range, &replacement);
-    }
-    text
 }
 
 pub fn apply_target_to_text(
@@ -190,7 +282,7 @@ pub fn apply_target_to_text(
         return Ok(text.to_string());
     }
     let tab_size = infer_json_indent_size(text);
-    let mut new_text = apply_ops_to_text(text, &ops);
+    let mut new_text = apply_ops_to_text(text, &ops, tab_size);
     let mut applied = parse_json_with_comments::<Value>(&new_text)
         .context("applying synced settings produced unparsable text")?;
     let target_doc = unflatten(target);
@@ -200,12 +292,9 @@ pub fn apply_target_to_text(
         };
         let segments = path.segments();
         for ancestor_len in (1..segments.len()).rev() {
-            let ancestor = SyncPath::from_segments(segments[..ancestor_len].iter().cloned());
+            let ancestor = SyncPath::from_segments(segments.iter().take(ancestor_len).cloned());
             let target_keeps_ancestor = value_at_path(&target_doc, &ancestor).is_some();
-            let is_empty_object = value_at_path(&applied, &ancestor)
-                .and_then(Value::as_object)
-                .is_some_and(Map::is_empty);
-            if target_keeps_ancestor || !is_empty_object {
+            if target_keeps_ancestor || !is_empty_object(value_at_path(&applied, &ancestor)) {
                 break;
             }
             let (range, replacement) =
@@ -235,14 +324,7 @@ pub fn apply_target_to_text(
     Ok(new_text)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum PatternSegment {
-    Literal(String),
-    AnyOne,
-    AnyDepth,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExclusionPattern(Vec<PatternSegment>);
 
 impl ExclusionPattern {
@@ -255,128 +337,35 @@ impl ExclusionPattern {
     }
 
     pub fn from_segments<'a>(segments: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut pattern = segments
-            .into_iter()
-            .map(|segment| match segment {
-                "*" => PatternSegment::AnyOne,
-                "**" => PatternSegment::AnyDepth,
-                _ => PatternSegment::Literal(segment.to_owned()),
-            })
-            .collect::<Vec<_>>();
-        pattern.dedup_by(|segment, previous| {
-            *segment == PatternSegment::AnyDepth && *previous == PatternSegment::AnyDepth
-        });
-        Self(pattern)
+        Self(
+            segments
+                .into_iter()
+                .map(|segment| match segment {
+                    "*" => PatternSegment::AnyOne,
+                    _ => PatternSegment::Literal(segment.to_owned()),
+                })
+                .collect(),
+        )
     }
 
     fn covers(&self, path: &SyncPath) -> bool {
-        let mut states = self.closure(BTreeSet::from([0]));
-        for segment in path.segments() {
-            if states.contains(&self.0.len()) {
-                return true;
-            }
-            states = self.step(&states, segment);
-        }
-        states.contains(&self.0.len())
+        self.0.len() <= path.segments().len() && self.matches_prefix_of(path)
     }
 
-    fn remainders_below(&self, path: &SyncPath) -> Vec<&[PatternSegment]> {
-        let mut states = self.closure(BTreeSet::from([0]));
-        for segment in path.segments() {
-            if states.contains(&self.0.len()) {
-                return Vec::new();
-            }
-            states = self.step(&states, segment);
-        }
-        if states.contains(&self.0.len()) {
-            return Vec::new();
-        }
-        states
+    fn remainder_below(&self, path: &SyncPath) -> Option<&[PatternSegment]> {
+        let remainder = self.0.get(path.segments().len()..)?;
+        (!remainder.is_empty() && self.matches_prefix_of(path)).then_some(remainder)
+    }
+
+    fn matches_prefix_of(&self, path: &SyncPath) -> bool {
+        self.0
             .iter()
-            .filter(|&&state| {
-                state == 0
-                    || self.0[state - 1] != PatternSegment::AnyDepth
-                    || !states.contains(&(state - 1))
-            })
-            .map(|&state| &self.0[state..])
-            .collect()
-    }
-
-    fn step(&self, states: &BTreeSet<usize>, key: &str) -> BTreeSet<usize> {
-        let next = states
-            .iter()
-            .filter_map(|&state| match self.0.get(state)? {
-                PatternSegment::AnyDepth => Some(state),
-                PatternSegment::AnyOne => Some(state + 1),
-                PatternSegment::Literal(literal) => (literal == key).then_some(state + 1),
-            })
-            .collect();
-        self.closure(next)
-    }
-
-    fn closure(&self, mut states: BTreeSet<usize>) -> BTreeSet<usize> {
-        let mut pending = states.iter().copied().collect::<Vec<_>>();
-        while let Some(state) = pending.pop() {
-            if self.0.get(state) == Some(&PatternSegment::AnyDepth) && states.insert(state + 1) {
-                pending.push(state + 1);
-            }
-        }
-        states
+            .zip(path.segments())
+            .all(|(segment, key)| segment.matches(key))
     }
 }
 
-impl PatternSegment {
-    fn matches(&self, key: &str) -> bool {
-        match self {
-            Self::AnyOne | Self::AnyDepth => true,
-            Self::Literal(literal) => literal == key,
-        }
-    }
-}
-
-// TODO kb cloud: exclusions synced from the group doc are a group-wide
-// redaction lever (any member can strip the whole doc); state this in the
-// RFC security section. Built-ins cannot be overridden by users — the
-// long-term fix is schema-driven `#[machine_scope]` instead of this list;
-// changing the list or its replication axes requires a
-// NON_MIGRATION_SCHEMA_EPOCH_BUMPS bump.
-pub(crate) const BUILT_IN_EXCLUSIONS: &[&[&str]] = &[
-    &[SETTINGS_SYNC_KEY, SETTINGS_SYNC_ENABLED_KEY],
-    &["proxy"],
-    &["edit_predictions", "copilot", "proxy"],
-    &["edit_predictions", "copilot", "proxy_no_verify"],
-    &["server_url"],
-    &["credentials_url"],
-    &["ssh_connections"],
-    &["wsl_connections"],
-    &["dev_container_connections"],
-    &["audio", "experimental.input_audio_device"],
-    &["audio", "experimental.output_audio_device"],
-    &["terminal", "env"],
-    &["lsp", "*", "binary", "env"],
-    &["dap", "*", "env"],
-    &["context_servers", "*", "**", "env"],
-    &["context_servers", "*", "headers"],
-    &["context_servers", "*", "oauth"],
-    &["agent_servers", "*", "env"],
-    &["language_models", "lmstudio", "api_key"],
-    &["language_models", "*", "custom_headers"],
-    &["language_models", "*", "*", "custom_headers"],
-];
-
-const EXCLUSION_CARRIERS: &[&[&str]] = &[
-    &[SETTINGS_SYNC_KEY, SETTINGS_SYNC_EXCLUDE_KEY],
-    &["*", SETTINGS_SYNC_KEY, SETTINGS_SYNC_EXCLUDE_KEY],
-    &[
-        "profiles",
-        "*",
-        "settings",
-        SETTINGS_SYNC_KEY,
-        SETTINGS_SYNC_EXCLUDE_KEY,
-    ],
-];
-
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ExclusionSet {
     patterns: BTreeSet<ExclusionPattern>,
 }
@@ -407,51 +396,28 @@ impl ExclusionSet {
         self.patterns.insert(pattern);
     }
 
-    pub fn extend(&mut self, other: Self) {
-        self.patterns.extend(other.patterns);
-    }
-
     pub fn extend_from_pointers<'a>(&mut self, pointers: impl IntoIterator<Item = &'a str>) {
-        for pointer in pointers {
-            match ExclusionPattern::parse(pointer) {
-                Some(pattern) => self.insert(pattern),
-                None => log::warn!("settings sync: invalid exclusion path {pointer:?}"),
-            }
-        }
+        self.patterns
+            .extend(pointers.into_iter().filter_map(ExclusionPattern::parse));
     }
 
     pub fn extend_from_doc(&mut self, doc: &Value) {
-        let Some(root) = doc.as_object() else {
-            return;
-        };
-        let profile_scopes = root
-            .get("profiles")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flat_map(|profiles| profiles.values())
-            .filter_map(|profile| profile.get("settings"));
-        for scope in std::iter::once(doc)
-            .chain(root.values())
-            .chain(profile_scopes)
+        if let Some(exclusion_list) = doc
+            .get(SETTINGS_SYNC_KEY)
+            .and_then(|settings_sync| settings_sync.get(SETTINGS_SYNC_EXCLUDE_KEY))
         {
-            if let Some(Value::Array(pointers)) = scope
-                .get(SETTINGS_SYNC_KEY)
-                .and_then(|settings_sync| settings_sync.get(SETTINGS_SYNC_EXCLUDE_KEY))
-            {
-                self.extend_from_pointers(pointers.iter().filter_map(Value::as_str));
-            }
+            self.extend_from_list(exclusion_list);
+        }
+    }
+
+    pub fn extend_from_list(&mut self, exclusion_list: &Value) {
+        if let Value::Array(pointers) = exclusion_list {
+            self.extend_from_pointers(pointers.iter().filter_map(Value::as_str));
         }
     }
 
     pub fn is_excluded(&self, path: &SyncPath) -> bool {
-        let covered = |path: &SyncPath| self.patterns.iter().any(|pattern| pattern.covers(path));
-        if is_exclusion_carrier(path) {
-            let scope = SyncPath::from_segments(
-                path.segments()[..path.segments().len() - 2].iter().cloned(),
-            );
-            return !scope.is_root() && covered(&scope);
-        }
-        covered(path)
+        !is_exclusion_list(path) && self.patterns.iter().any(|pattern| pattern.covers(path))
     }
 
     pub fn pointers(&self) -> Vec<String> {
@@ -466,7 +432,6 @@ impl ExclusionSet {
                     .iter()
                     .map(|segment| match segment {
                         PatternSegment::AnyOne => "/*".to_string(),
-                        PatternSegment::AnyDepth => "/**".to_string(),
                         PatternSegment::Literal(literal) => {
                             SyncPath::from_segments([literal.as_str()]).to_string()
                         }
@@ -496,69 +461,203 @@ impl ExclusionSet {
                 restore_excluded_entry(&mut restored, path, local_value.clone());
                 continue;
             }
-            if is_exclusion_carrier(path) {
+            if is_exclusion_list(path) {
                 continue;
             }
-            let fragments = self
-                .patterns
-                .iter()
-                .flat_map(|pattern| pattern.remainders_below(path))
-                .filter_map(|remainder| extract_matching(local_value, remainder))
-                .collect::<Vec<_>>();
-            if fragments.is_empty() {
+            let Some(excluded_parts) = self.excluded_parts(path, local_value) else {
                 continue;
-            }
-            match (restored.get_mut(path), merged.get(path)) {
-                (Some(restored_value), Some(synced_value)) => {
-                    for fragment in fragments {
-                        let mut candidate = restored_value.clone();
-                        merge_values(&mut candidate, fragment);
-                        if self.keeps_synced_value(path, &candidate, synced_value) {
-                            *restored_value = candidate;
-                        } else if !dropped.contains(path) {
-                            log::warn!(
-                                "settings sync: dropping local excluded parts of {path}, the synced value has no room for them"
-                            );
-                            dropped.push(path.clone());
-                        }
+            };
+            match restored.get_mut(path) {
+                Some(restored_value) if is_empty_object(Some(restored_value)) => {
+                    *restored_value = excluded_parts;
+                }
+                Some(restored_value) => {
+                    if !merge_keeping(restored_value, excluded_parts) {
+                        log::warn!(
+                            "settings sync: dropping local excluded parts of {path}, the synced value has no room for them"
+                        );
+                        dropped.push(path.clone());
                     }
                 }
-                (None, _) if self.redact_entry(path, &mut local_value.clone()) => {
-                    let excluded = fragments
-                        .into_iter()
-                        .reduce(|mut excluded, part| {
-                            merge_values(&mut excluded, part);
-                            excluded
-                        })
-                        .unwrap_or_default();
-                    restore_excluded_entry(&mut restored, path, excluded)
+                None if self.redact_entry(path, &mut local_value.clone()) => {
+                    restore_excluded_entry(&mut restored, path, excluded_parts)
                 }
-                _ => {}
+                None => {
+                    log::warn!(
+                        "settings sync: dropping local excluded parts of {path}, the synced settings no longer hold it"
+                    );
+                    dropped.push(path.clone());
+                }
             }
         }
         (restored, dropped)
     }
 
-    fn keeps_synced_value(&self, path: &SyncPath, candidate: &Value, synced: &Value) -> bool {
-        let mut synced_view = candidate.clone();
-        let synced_view = (!self.redact_entry(path, &mut synced_view)).then_some(synced_view);
-        without_empty_objects(synced_view.as_ref()) == without_empty_objects(Some(synced))
+    pub(crate) fn strip_remote(&self, paths: &mut PathMap) {
+        paths.retain(|path, value| !self.removes_entry(path, value));
+    }
+
+    pub(crate) fn strips_to(
+        &self,
+        path: &SyncPath,
+        value: &Value,
+        stripped: Option<&Value>,
+    ) -> bool {
+        let Some(stripped) = stripped else {
+            return self.removes_entry(path, &mut value.clone());
+        };
+        let remainders = self
+            .patterns
+            .iter()
+            .filter_map(|pattern| pattern.remainder_below(path))
+            .collect::<Vec<_>>();
+        is_strip_of(stripped, value, &remainders)
+    }
+
+    pub(crate) fn local_view<'a>(
+        &self,
+        local: &PathMap,
+        synced_paths: impl IntoIterator<Item = &'a SyncPath>,
+    ) -> PathMap {
+        let mut view = local.clone();
+        self.strip(&mut view);
+        for path in synced_paths {
+            if holds_at_or_below(local, path) && !holds_at_or_below(&view, path) {
+                view.insert(path.clone(), Value::Object(Map::new()));
+            }
+        }
+        view
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn remove_from_doc(&self, doc: &mut Value) {
+        let exclusion_list = value_at_path(doc, &exclusion_list_path()).cloned();
+        for pattern in &self.patterns {
+            if pattern.0.is_empty() {
+                *doc = Value::Object(Map::new());
+            } else {
+                remove_matching(doc, &pattern.0);
+            }
+        }
+        if let Some(exclusion_list) = exclusion_list {
+            set_at_path(doc, &exclusion_list_path(), exclusion_list);
+        }
+    }
+
+    pub(crate) fn upload_differences(
+        &self,
+        classifier: &DocumentClassifier,
+        doc: &Value,
+        reference: &Value,
+    ) -> Vec<SyncPath> {
+        let upload = |doc: &Value| {
+            let mut paths = flatten_doc(classifier, doc);
+            self.strip(&mut paths);
+            unflatten(&paths)
+        };
+        let mut differences = Vec::new();
+        collect_differences(
+            Some(&upload(doc)),
+            Some(&upload(reference)),
+            SyncPath::root(),
+            &mut differences,
+        );
+        differences
+    }
+
+    pub(crate) fn excluded_parts(&self, path: &SyncPath, value: &Value) -> Option<Value> {
+        self.patterns
+            .iter()
+            .filter_map(|pattern| pattern.remainder_below(path))
+            .filter_map(|remainder| extract_matching(value, remainder))
+            .reduce(|mut parts, part| {
+                merge_keeping(&mut parts, part);
+                parts
+            })
+    }
+
+    fn removes_entry(&self, path: &SyncPath, value: &mut Value) -> bool {
+        self.redact_entry(path, value) && (self.is_excluded(path) || !is_empty_object(Some(value)))
     }
 
     fn redact_entry(&self, path: &SyncPath, value: &mut Value) -> bool {
         if self.is_excluded(path) {
             return true;
         }
-        if is_exclusion_carrier(path) {
+        if is_exclusion_list(path) {
             return false;
         }
         self.patterns.iter().any(|pattern| {
             pattern
-                .remainders_below(path)
-                .into_iter()
-                .any(|remainder| redact_matching(value, remainder))
+                .remainder_below(path)
+                .is_some_and(|remainder| redact_matching(value, remainder))
         })
     }
+}
+
+pub(crate) fn is_valid_exclusion_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "*"
+        && segment != "**"
+        && !segment.contains('\0')
+        && !segment.starts_with(POINTER_EDGE_WHITESPACE)
+        && !segment.ends_with(POINTER_EDGE_WHITESPACE)
+}
+
+pub(crate) fn merged_exclusion_list(
+    base: Option<&PathMap>,
+    local: &PathMap,
+    remote: &PathMap,
+) -> Option<Value> {
+    let list_path = exclusion_list_path();
+    merge_exclusion_lists(
+        base.and_then(|base| base.get(&list_path)),
+        local.get(&list_path),
+        remote.get(&list_path),
+    )
+}
+
+pub(crate) fn union_exclusion_list(merged: &mut PathMap, local: &PathMap, remote: &PathMap) {
+    let list_path = exclusion_list_path();
+    if let Some(exclusion_list) =
+        merge_exclusion_lists(None, local.get(&list_path), remote.get(&list_path))
+    {
+        merged.retain(|path, _| !list_path.starts_with(path) || *path == list_path);
+        merged.insert(list_path, exclusion_list);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PatternSegment {
+    Literal(String),
+    AnyOne,
+}
+
+impl PatternSegment {
+    fn matches(&self, key: &str) -> bool {
+        match self {
+            Self::AnyOne => true,
+            Self::Literal(literal) => literal == key,
+        }
+    }
+}
+
+fn apply_ops_to_text(text: &str, ops: &[SyncOp], tab_size: usize) -> String {
+    let mut text = text.to_string();
+    for op in ops {
+        let (path, new_value) = match op {
+            SyncOp::Set { path, value } => (path, Some(value)),
+            SyncOp::Delete { path } => (path, None),
+        };
+        let (range, replacement) =
+            replace_object_value_in_json_text(&text, path.segments(), tab_size, new_value);
+        text.replace_range(range, &replacement);
+    }
+    text
 }
 
 fn flatten_value(
@@ -585,7 +684,26 @@ fn flatten_value(
             );
         }
     } else {
-        paths.insert(path, value.clone());
+        let mut value = value.clone();
+        normalize_numbers(&mut value);
+        paths.insert(path, value);
+    }
+}
+
+fn normalize_numbers(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(float) = number.as_f64()
+                && number.is_f64()
+                && float.abs() >= 1e16
+                && let Some(integer) = float.to_string().parse().ok().and_then(Number::from_i128)
+            {
+                *number = integer;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_numbers),
+        Value::Object(object) => object.values_mut().for_each(normalize_numbers),
+        _ => {}
     }
 }
 
@@ -596,18 +714,12 @@ fn set_at_path(doc: &mut Value, path: &SyncPath, value: Value) {
         return;
     };
     for segment in parents {
-        if !current.is_object() {
-            *current = Value::Object(Map::new());
-        }
         let Value::Object(object) = current else {
             return;
         };
         current = object
             .entry(segment.clone())
             .or_insert_with(|| Value::Object(Map::new()));
-    }
-    if !current.is_object() {
-        *current = Value::Object(Map::new());
     }
     if let Some(object) = current.as_object_mut() {
         object.insert(leaf_key.clone(), value);
@@ -634,22 +746,18 @@ fn remove_at_path(doc: &mut Value, path: &SyncPath) {
 }
 
 fn resolve_structural_overlaps(
-    base: &PathMap,
-    local: &PathMap,
     remote: &PathMap,
     merged: &mut PathMap,
-    conflicts: &mut Vec<Conflict>,
+    conflicts: &mut BTreeSet<SyncPath>,
 ) {
     let paths = merged.keys().cloned().collect::<Vec<_>>();
     let mut compatible_markers = BTreeSet::new();
     let mut losers = BTreeSet::new();
     for (index, ancestor) in paths.iter().enumerate() {
-        let ancestor_is_empty_marker = merged
-            .get(ancestor)
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty);
-        for descendant in paths[index + 1..]
+        let ancestor_is_empty_marker = is_empty_object(merged.get(ancestor));
+        for descendant in paths
             .iter()
+            .skip(index + 1)
             .take_while(|path| path.starts_with(ancestor))
         {
             if ancestor_is_empty_marker {
@@ -673,13 +781,15 @@ fn resolve_structural_overlaps(
                 .take_while(|(path, _)| path.starts_with(&loser))
                 .map(|(path, value)| (path.clone(), value.clone())),
         );
-        conflicts.push(Conflict {
-            base: base.get(&loser).cloned(),
-            local: local.get(&loser).cloned(),
-            remote: remote.get(&loser).cloned(),
-            path: loser,
-            changed_by: None,
-        });
+        let covered_conflicts = conflicts
+            .range(loser.clone()..)
+            .take_while(|conflict| conflict.starts_with(&loser))
+            .cloned()
+            .collect::<Vec<_>>();
+        for conflict in covered_conflicts {
+            conflicts.remove(&conflict);
+        }
+        conflicts.insert(loser);
     }
 }
 
@@ -687,31 +797,39 @@ fn merge_exclusion_lists(
     base: Option<&Value>,
     local: Option<&Value>,
     remote: Option<&Value>,
-) -> Option<Option<Value>> {
-    fn as_list(value: Option<&Value>) -> Option<&[Value]> {
-        match value {
-            None => Some(&[]),
-            Some(Value::Array(items)) => Some(items.as_slice()),
-            Some(_) => None,
+) -> Option<Value> {
+    let base_items = base.and_then(Value::as_array);
+    let local_items = local.and_then(Value::as_array);
+    let remote_items = remote.and_then(Value::as_array);
+    let [base_set, local_set, remote_set] = [base_items, local_items, remote_items]
+        .map(|items| items.into_iter().flatten().collect::<HashSet<_>>());
+    let mut merged = Vec::new();
+    let mut merged_set = HashSet::new();
+    for item in remote_items.into_iter().chain(local_items).flatten() {
+        let kept =
+            !base_set.contains(item) || (local_set.contains(item) && remote_set.contains(item));
+        if kept && merged_set.insert(item) {
+            merged.push(item.clone());
         }
     }
-    let (base_items, local_items, remote_items) =
-        (as_list(base)?, as_list(local)?, as_list(remote)?);
-    let mut items = Vec::new();
-    for item in remote_items.iter().chain(local_items) {
-        let kept = !base_items.contains(item)
-            || (local_items.contains(item) && remote_items.contains(item));
-        if kept && !items.contains(item) {
-            items.push(item.clone());
-        }
-    }
-    Some(
-        if items.is_empty() && (local.is_none() || remote.is_none()) {
-            None
+    if merged.is_empty() {
+        let (base_present, local_present, remote_present) = (
+            base_items.is_some(),
+            local_items.is_some(),
+            remote_items.is_some(),
+        );
+        let present = if local_present == base_present {
+            remote_present
         } else {
-            Some(Value::Array(items))
-        },
-    )
+            local_present
+        };
+        return present.then(|| Value::Array(Vec::new()));
+    }
+    let verbatim = local_items
+        .filter(|local_items| Some(*local_items) != base_items && local_set == merged_set)
+        .or(remote_items.filter(|_| remote_set == merged_set))
+        .cloned();
+    Some(Value::Array(verbatim.unwrap_or(merged)))
 }
 
 fn object_edits(path: SyncPath, current: &Value, target: Value) -> Vec<SyncOp> {
@@ -745,81 +863,15 @@ fn object_edits(path: SyncPath, current: &Value, target: Value) -> Vec<SyncOp> {
     }
 }
 
-pub(crate) fn merged_exclusion_lists(
-    base: Option<&PathMap>,
-    local: &PathMap,
-    remote: &PathMap,
-) -> PathMap {
-    let carriers = base
-        .into_iter()
-        .flat_map(|base| base.keys())
-        .chain(local.keys())
-        .chain(remote.keys())
-        .filter(|path| is_exclusion_carrier(path))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    carriers
-        .into_iter()
-        .filter_map(|carrier| {
-            let (local_list, remote_list) = (local.get(&carrier), remote.get(&carrier));
-            let merged = merge_exclusion_lists(
-                base.and_then(|base| base.get(&carrier)),
-                local_list,
-                remote_list,
-            )
-            .unwrap_or_else(|| {
-                let items = remote_list
-                    .into_iter()
-                    .chain(local_list)
-                    .filter_map(Value::as_array)
-                    .flatten()
-                    .fold(Vec::new(), |mut items, item| {
-                        if !items.contains(item) {
-                            items.push(item.clone());
-                        }
-                        items
-                    });
-                Some(Value::Array(items))
-            })?;
-            Some((carrier, merged))
-        })
-        .collect()
-}
-
-pub(crate) fn union_exclusion_lists(merged: &mut PathMap, local: &PathMap, remote: &PathMap) {
-    let carriers = local
-        .keys()
-        .chain(remote.keys())
-        .filter(|path| is_exclusion_carrier(path))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for carrier in carriers {
-        if let Some(Some(exclusion_list)) =
-            merge_exclusion_lists(None, local.get(&carrier), remote.get(&carrier))
-        {
-            merged.retain(|path, value| {
-                !(carrier.starts_with(path) && *path != carrier && is_empty_object(Some(value)))
-            });
-            merged.insert(carrier, exclusion_list);
-        }
-    }
-}
-
 fn is_empty_object(value: Option<&Value>) -> bool {
     value.and_then(Value::as_object).is_some_and(Map::is_empty)
 }
 
-fn without_empty_objects(value: Option<&Value>) -> Option<Value> {
-    match value? {
-        Value::Object(object) => {
-            let object = object
-                .iter()
-                .filter_map(|(key, child)| Some((key.clone(), without_empty_objects(Some(child))?)))
-                .collect::<Map<_, _>>();
-            (!object.is_empty()).then_some(Value::Object(object))
-        }
-        other => Some(other.clone()),
-    }
+fn holds_at_or_below(paths: &PathMap, path: &SyncPath) -> bool {
+    paths
+        .range(path.clone()..)
+        .next()
+        .is_some_and(|(descendant, _)| descendant.starts_with(path))
 }
 
 fn has_strict_descendant(paths: &PathMap, path: &SyncPath) -> bool {
@@ -829,22 +881,26 @@ fn has_strict_descendant(paths: &PathMap, path: &SyncPath) -> bool {
         .any(|(descendant, _)| descendant != path)
 }
 
-fn is_exclusion_carrier(path: &SyncPath) -> bool {
-    EXCLUSION_CARRIERS.iter().any(|carrier| {
-        carrier.len() == path.segments().len()
-            && carrier
-                .iter()
-                .zip(path.segments())
-                .all(|(carrier_segment, segment)| {
-                    *carrier_segment == "*" || carrier_segment == segment
-                })
-    })
+fn value_at_path<'a>(doc: &'a Value, path: &SyncPath) -> Option<&'a Value> {
+    let mut current = doc;
+    for segment in path.segments() {
+        current = current.as_object()?.get(segment)?;
+    }
+    Some(current)
+}
+
+fn exclusion_list_path() -> SyncPath {
+    SyncPath::from_segments(EXCLUSION_LIST_PATH)
+}
+
+fn is_exclusion_list(path: &SyncPath) -> bool {
+    path.segments() == EXCLUSION_LIST_PATH
 }
 
 fn restore_excluded_entry(restored: &mut PathMap, path: &SyncPath, value: Value) {
     restored.retain(|restored_path, restored_value| {
         let overlaps = restored_path.starts_with(path) || path.starts_with(restored_path);
-        if overlaps && !restored_value.as_object().is_some_and(Map::is_empty) {
+        if overlaps && !is_empty_object(Some(restored_value)) {
             log::warn!(
                 "settings sync: keeping local excluded {path}, it replaces synced {restored_path}"
             );
@@ -858,33 +914,87 @@ fn redact_matching(value: &mut Value, segments: &[PatternSegment]) -> bool {
     let Some((first, rest)) = segments.split_first() else {
         return true;
     };
-    if *first == PatternSegment::AnyDepth {
-        if let Value::Array(items) = value {
-            return items.iter().any(|item| matches_within(item, segments));
-        }
-        if !value.is_object() {
-            return rest.is_empty();
-        }
-        if redact_matching(value, rest) {
-            return true;
-        }
-        let Value::Object(object) = value else {
-            return false;
-        };
-        let was_empty = object.is_empty();
-        object.retain(|_, child| {
-            !((child.is_object() || child.is_array()) && redact_matching(child, segments))
-        });
-        return !was_empty && object.is_empty();
-    }
     match value {
         Value::Array(_) => true,
         Value::Object(object) => {
             let was_empty = object.is_empty();
-            object.retain(|key, child| !(first.matches(key) && redact_matching(child, rest)));
+            object.retain(|key, child| {
+                !(first.matches(key)
+                    && (is_empty_object(Some(child)) || redact_matching(child, rest)))
+            });
             !was_empty && object.is_empty()
         }
         _ => false,
+    }
+}
+
+fn is_strip_of(stripped: &Value, value: &Value, remainders: &[&[PatternSegment]]) -> bool {
+    let (Value::Object(stripped_object), Value::Object(object)) = (stripped, value) else {
+        return stripped == value;
+    };
+    stripped_object.keys().all(|key| object.contains_key(key))
+        && object.iter().all(|(key, child)| {
+            let below = remainders
+                .iter()
+                .filter_map(|remainder| {
+                    let (first, rest) = remainder.split_first()?;
+                    first.matches(key).then_some(rest)
+                })
+                .collect::<Vec<_>>();
+            match stripped_object.get(key) {
+                Some(stripped_child) => is_strip_of(stripped_child, child, &below),
+                None => {
+                    let mut child = child.clone();
+                    below.iter().any(|rest| {
+                        is_empty_object(Some(&child)) || redact_matching(&mut child, rest)
+                    })
+                }
+            }
+        })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn remove_matching(value: &mut Value, segments: &[PatternSegment]) {
+    let (Value::Object(object), Some((first, rest))) = (value, segments.split_first()) else {
+        return;
+    };
+    object.retain(|key, child| !(first.matches(key) && (rest.is_empty() || child.is_array())));
+    for (key, child) in object {
+        if first.matches(key) {
+            remove_matching(child, rest);
+        }
+    }
+}
+
+fn collect_differences(
+    value: Option<&Value>,
+    reference: Option<&Value>,
+    path: SyncPath,
+    differences: &mut Vec<SyncPath>,
+) {
+    match (value, reference) {
+        (Some(Value::Object(object)), _) if !object.is_empty() => {
+            let reference_object = reference.and_then(Value::as_object);
+            for (key, child) in object {
+                let reference = reference_object.and_then(|reference| reference.get(key));
+                collect_differences(Some(child), reference, path.join(key), differences);
+            }
+            for (key, child) in reference_object.into_iter().flatten() {
+                if !object.contains_key(key) {
+                    collect_differences(None, Some(child), path.join(key), differences);
+                }
+            }
+            if reference.is_some() && reference_object.is_none() {
+                differences.push(path);
+            }
+        }
+        (None, Some(Value::Object(reference))) => {
+            for (key, child) in reference {
+                collect_differences(None, Some(child), path.join(key), differences);
+            }
+        }
+        (value, reference) if value == reference => {}
+        _ => differences.push(path),
     }
 }
 
@@ -892,37 +1002,20 @@ fn extract_matching(value: &Value, segments: &[PatternSegment]) -> Option<Value>
     let Some((first, rest)) = segments.split_first() else {
         return Some(value.clone());
     };
-    if *first == PatternSegment::AnyDepth {
-        if let Value::Array(items) = value {
-            return items
-                .iter()
-                .any(|item| matches_within(item, segments))
-                .then(|| value.clone());
-        }
-        let Value::Object(object) = value else {
-            return rest.is_empty().then(|| value.clone());
-        };
-        let mut extracted = extract_matching(value, rest);
-        let nested = object
-            .iter()
-            .filter(|(_, child)| child.is_object() || child.is_array())
-            .filter_map(|(key, child)| Some((key.clone(), extract_matching(child, segments)?)))
-            .collect::<Map<_, _>>();
-        if !nested.is_empty() {
-            match &mut extracted {
-                Some(extracted) => merge_values(extracted, Value::Object(nested)),
-                None => extracted = Some(Value::Object(nested)),
-            }
-        }
-        return extracted;
-    }
     match value {
         Value::Array(_) => Some(value.clone()),
         Value::Object(object) => {
             let extracted = object
                 .iter()
                 .filter(|(key, _)| first.matches(key))
-                .filter_map(|(key, child)| Some((key.clone(), extract_matching(child, rest)?)))
+                .filter_map(|(key, child)| {
+                    let extracted = if is_empty_object(Some(child)) {
+                        child.clone()
+                    } else {
+                        extract_matching(child, rest)?
+                    };
+                    Some((key.clone(), extracted))
+                })
                 .collect::<Map<_, _>>();
             (!extracted.is_empty()).then_some(Value::Object(extracted))
         }
@@ -930,23 +1023,20 @@ fn extract_matching(value: &Value, segments: &[PatternSegment]) -> Option<Value>
     }
 }
 
-fn matches_within(value: &Value, segments: &[PatternSegment]) -> bool {
-    let mut probe = value.clone();
-    redact_matching(&mut probe, segments) || probe != *value
-}
-
-fn merge_values(target: &mut Value, source: Value) {
+fn merge_keeping(target: &mut Value, source: Value) -> bool {
     match (target, source) {
         (Value::Object(target), Value::Object(source)) => {
+            let mut fits = true;
             for (key, value) in source {
                 match target.get_mut(&key) {
-                    Some(existing) => merge_values(existing, value),
+                    Some(existing) => fits &= merge_keeping(existing, value),
                     None => {
                         target.insert(key, value);
                     }
                 }
             }
+            fits
         }
-        (target, source) => *target = source,
+        (target, source) => *target == source,
     }
 }

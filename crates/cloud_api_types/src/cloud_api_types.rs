@@ -18,6 +18,7 @@ pub use crate::plan::*;
 pub use crate::timestamp::Timestamp;
 
 pub const ZED_SYSTEM_ID_HEADER_NAME: &str = "x-zed-system-id";
+pub const SYNCED_SETTINGS_KIND_SETTINGS: &str = "settings";
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetAuthenticatedUserResponse {
@@ -110,28 +111,21 @@ pub struct SystemSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncedSettings {
-    pub group_id: String,
-    pub document_id: String,
-    pub kind: String,
     pub version: u64,
     pub schema_epoch: u64,
     pub doc: serde_json::Value,
-    pub updated_by_system_id: Option<String>,
-    #[serde(default)]
+    pub updated_by_system_id: String,
     pub provenance: BTreeMap<String, SyncedSettingsPathProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSettingsPathProvenance {
     pub version: u64,
-    pub system_id: Option<String>,
+    pub system_id: String,
 }
-
-pub const SYNCED_SETTINGS_KIND_SETTINGS: &str = "settings";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSyncedSettingsResponse {
-    #[serde(default)]
     pub group_id: Option<String>,
     pub synced_settings: Option<SyncedSettings>,
 }
@@ -140,8 +134,6 @@ pub struct GetSyncedSettingsResponse {
 pub struct UpdateSyncedSettingsBody {
     pub kind: String,
     pub base_version: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_document_id: Option<String>,
     pub schema_epoch: u64,
     pub doc: serde_json::Value,
     pub expected_group_id: String,
@@ -151,8 +143,6 @@ pub struct UpdateSyncedSettingsBody {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSyncedSettingsResponse {
-    pub group_id: String,
-    pub document_id: String,
     pub version: u64,
 }
 
@@ -183,11 +173,11 @@ pub struct JoinSyncedSettingsGroupBody {
     pub group: SyncedSettingsGroupTarget,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSyncedSettingsHostBody {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<SyncedSettingsGroupTarget>,
 }
 
@@ -195,20 +185,18 @@ pub struct UpdateSyncedSettingsHostBody {
 pub struct SyncedSettingsRevision {
     pub version: u64,
     pub created_at: Timestamp,
-    pub system_id: Option<String>,
+    pub system_id: String,
     pub schema_epoch: u64,
     pub doc: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListSyncedSettingsHistoryResponse {
-    #[serde(default)]
     pub group_id: Option<String>,
     pub revisions: Vec<SyncedSettingsRevision>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncedSettingsErasureScope {
     Group,
     Account,

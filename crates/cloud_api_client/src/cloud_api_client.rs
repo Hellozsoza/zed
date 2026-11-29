@@ -2,6 +2,7 @@ mod llm_token;
 mod websocket;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 pub use cloud_api_types::*;
@@ -15,6 +16,8 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 pub use llm_token::LlmApiToken;
+
+const SYNCED_SETTINGS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Credentials {
     user_id: u32,
@@ -65,10 +68,12 @@ pub struct CloudApiClient {
     authentication: Authentication,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum UpdateSyncedSettingsResult {
     Written(UpdateSyncedSettingsResponse),
-    Conflict(GetSyncedSettingsResponse),
+    Conflict,
+    HostNotRegistered,
+    Busy,
 }
 
 impl CloudApiClient {
@@ -294,26 +299,18 @@ impl CloudApiClient {
         system_id: Option<String>,
         kind: &str,
     ) -> Result<GetSyncedSettingsResponse, ClientApiError> {
-        let request_builder = Request::builder()
-            .method(Method::GET)
-            .uri(
-                self.http_client
-                    .build_zed_cloud_url_with_query("/client/synced_settings", [("kind", kind)])
-                    .map_err(ClientApiError::RequestBuildFailed)?
-                    .as_ref(),
-            )
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-
-        let mut response = self
-            .send_authenticated_request(
-                request_builder,
-                AsyncBody::default(),
-                Some(expected_user_id),
-            )
-            .await?;
-        Self::read_response_json(&mut response).await
+        let url = self
+            .http_client
+            .build_zed_cloud_url_with_query("/client/synced_settings", [("kind", kind)])
+            .map_err(ClientApiError::RequestBuildFailed)?;
+        self.send_synced_settings_json_request(
+            Method::GET,
+            url,
+            expected_user_id,
+            system_id,
+            AsyncBody::default(),
+        )
+        .await
     }
 
     pub async fn update_synced_settings(
@@ -322,35 +319,31 @@ impl CloudApiClient {
         system_id: Option<String>,
         body: UpdateSyncedSettingsBody,
     ) -> Result<UpdateSyncedSettingsResult, ClientApiError> {
-        let request_builder = Request::builder()
-            .method(Method::PUT)
-            .uri(
-                self.http_client
-                    .build_zed_cloud_url("/client/synced_settings")
-                    .map_err(ClientApiError::RequestBuildFailed)?
-                    .as_ref(),
+        let url = self
+            .http_client
+            .build_zed_cloud_url("/client/synced_settings")
+            .map_err(ClientApiError::RequestBuildFailed)?;
+        match self
+            .send_synced_settings_json_request(
+                Method::PUT,
+                url,
+                expected_user_id,
+                system_id,
+                Json(body),
             )
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-
-        let response = match self
-            .send_authenticated_request(request_builder, Json(body), Some(expected_user_id))
             .await
         {
-            Ok(mut response) => {
-                Self::read_response_json::<UpdateSyncedSettingsResponse>(&mut response).await
-            }
-            Err(error) => Err(error),
-        };
-        match response {
             Ok(response) => Ok(UpdateSyncedSettingsResult::Written(response)),
-            Err(ClientApiError::ServerError { status, body, .. })
-                if status == StatusCode::CONFLICT =>
+            Err(ClientApiError::ServerError { status, .. }) if status == StatusCode::CONFLICT => {
+                Ok(UpdateSyncedSettingsResult::Conflict)
+            }
+            Err(ClientApiError::ServerError { status, .. })
+                if status == StatusCode::PRECONDITION_FAILED =>
             {
-                let current = serde_json::from_str::<GetSyncedSettingsResponse>(&body)
-                    .map_err(|error| ClientApiError::InvalidResponse(error.into()))?;
-                Ok(UpdateSyncedSettingsResult::Conflict(current))
+                Ok(UpdateSyncedSettingsResult::HostNotRegistered)
+            }
+            Err(ClientApiError::ServerError { status, .. }) if status == StatusCode::LOCKED => {
+                Ok(UpdateSyncedSettingsResult::Busy)
             }
             Err(error) => Err(error),
         }
@@ -490,14 +483,12 @@ impl CloudApiClient {
         system_id: Option<String>,
         body: impl Into<AsyncBody>,
     ) -> Result<T, ClientApiError> {
-        let request_builder = Request::builder()
-            .method(method)
-            .uri(url.as_ref())
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
         let mut response = self
-            .send_authenticated_request(request_builder, body, Some(expected_user_id))
+            .send_authenticated_request(
+                synced_settings_request(method, &url, system_id),
+                body,
+                Some(expected_user_id),
+            )
             .await?;
         Self::read_response_json(&mut response).await
     }
@@ -509,19 +500,21 @@ impl CloudApiClient {
         expected_user_id: u32,
         system_id: Option<String>,
     ) -> Result<(), ClientApiError> {
-        let request_builder = Request::builder()
-            .method(method)
-            .uri(url.as_ref())
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-        self.send_authenticated_request(
-            request_builder,
-            AsyncBody::default(),
-            Some(expected_user_id),
-        )
-        .await?;
-        Ok(())
+        let status = self
+            .send_authenticated_request(
+                synced_settings_request(method, &url, system_id),
+                AsyncBody::default(),
+                Some(expected_user_id),
+            )
+            .await?
+            .status();
+        if status == StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(ClientApiError::InvalidResponse(anyhow!(
+                "expected 204 No Content, got {status}"
+            )))
+        }
     }
 
     pub async fn submit_agent_feedback(&self, body: SubmitAgentThreadFeedbackBody) -> Result<()> {
@@ -595,8 +588,26 @@ fn build_request(
         .body(body.into())?)
 }
 
+fn synced_settings_request(
+    method: Method,
+    url: &Url,
+    system_id: Option<String>,
+) -> request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(url.as_ref())
+        .timeout(SYNCED_SETTINGS_REQUEST_TIMEOUT)
+        .when_some(system_id, |builder, system_id| {
+            builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use http_client::FakeHttpClient;
+
     use super::*;
 
     #[test]
@@ -637,5 +648,93 @@ mod tests {
             Some("123 token")
         );
         Ok(())
+    }
+
+    #[test]
+    fn update_synced_settings_maps_refusals_and_is_bound_to_the_expected_account() {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let client = CloudApiClient::new(FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                let status = match request_count.fetch_add(1, Ordering::SeqCst) {
+                    0 => StatusCode::CONFLICT,
+                    1 => StatusCode::PRECONDITION_FAILED,
+                    _ => StatusCode::LOCKED,
+                };
+                async move {
+                    Ok(Response::builder()
+                        .status(status)
+                        .body(AsyncBody::default())?)
+                }
+            }
+        }));
+        client.set_credentials(1, "token".to_string());
+        let update = |expected_user_id| {
+            futures::executor::block_on(client.update_synced_settings(
+                expected_user_id,
+                None,
+                UpdateSyncedSettingsBody {
+                    kind: SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
+                    base_version: Some(1),
+                    schema_epoch: 1,
+                    doc: serde_json::json!({}),
+                    expected_group_id: "home".to_string(),
+                    exclusions: Vec::new(),
+                },
+            ))
+            .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(
+            (
+                update(1),
+                update(1),
+                update(1),
+                update(2),
+                request_count.load(Ordering::SeqCst)
+            ),
+            (
+                Ok(UpdateSyncedSettingsResult::Conflict),
+                Ok(UpdateSyncedSettingsResult::HostNotRegistered),
+                Ok(UpdateSyncedSettingsResult::Busy),
+                Err("not signed in".to_string()),
+                3
+            )
+        );
+    }
+
+    #[test]
+    fn erase_synced_settings_is_done_only_with_no_content_and_is_bound_to_the_expected_account() {
+        let request_count = AtomicUsize::new(0);
+        let client = CloudApiClient::new(FakeHttpClient::create(move |_| {
+            let status = match request_count.fetch_add(1, Ordering::SeqCst) {
+                0 => StatusCode::OK,
+                _ => StatusCode::NO_CONTENT,
+            };
+            async move {
+                Ok(Response::builder()
+                    .status(status)
+                    .body(AsyncBody::default())?)
+            }
+        }));
+        client.set_credentials(1, "token".to_string());
+        let erase = |expected_user_id| {
+            futures::executor::block_on(client.erase_synced_settings(
+                expected_user_id,
+                None,
+                SyncedSettingsErasureScope::Account,
+                None,
+            ))
+            .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(
+            (erase(1), erase(1), erase(2)),
+            (
+                Err("invalid response".to_string()),
+                Ok(()),
+                Err("not signed in".to_string())
+            )
+        );
     }
 }
