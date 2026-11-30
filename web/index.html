@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zed Web (WASM)</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="zed-app">
+    <header class="zed-titlebar">
+      <div class="zed-title-left">
+        <span class="zed-logo">ZED</span>
+        <span class="zed-workspace">zed-wasm</span>
+      </div>
+      <div class="zed-breadcrumbs" id="breadcrumbs">src / main.rs</div>
+      <div class="zed-title-right">
+        <input id="lsp-ws-url" class="lsp-input" type="text" placeholder="Optional LSP WebSocket URL (ws://...)" />
+        <span class="wasm-badge" id="wasm-status">WASM: loading</span>
+      </div>
+    </header>
+
+    <div class="zed-main">
+      <aside class="zed-sidebar">
+        <div class="sidebar-header">PROJECT</div>
+        <ul class="file-tree" id="file-tree"></ul>
+      </aside>
+
+      <section class="zed-editor-pane">
+        <div class="zed-tabs" id="tabs"></div>
+        <div class="zed-editor-body">
+          <div class="zed-gutter" id="gutter">1</div>
+          <textarea id="editor" class="zed-textarea" spellcheck="false"></textarea>
+        </div>
+        <div class="zed-completions" id="completions" hidden></div>
+        <div class="zed-diagnostics-panel" id="diagnostics-panel"></div>
+      </section>
+    </div>
+
+    <footer class="zed-statusbar">
+      <div class="status-left">
+        <span id="status-lsp">LSP: rust-analyzer (browser)</span>
+        <span id="status-diag">0 warnings</span>
+      </div>
+      <div class="status-right">
+        <span id="status-cursor">1:1</span>
+        <span id="status-lang">Rust</span>
+        <span>UTF-8</span>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
